@@ -259,13 +259,86 @@ fn reasoning_effort_for_config(model_config: &ModelConfig) -> Option<String> {
         .unwrap_or_else(|| Some(get_reasoning_effort(&model_config.model_name)))
 }
 
+const VIEWER_SCREENSHOT: &str = "axiowl_ide__kvm_screenshot";
+
+// Only the model's immediate follow-up to its own viewer capture gets pixels.
+// Historical frames, other MCP tools and non-vision requests keep text output.
+fn attach_viewer_frame(messages: &[Message], items: &mut [Value]) {
+    let [.., request, reply] = messages else {
+        return;
+    };
+    if request.role != Role::Assistant
+        || reply.role != Role::User
+        || !request.is_agent_visible()
+        || !reply.is_agent_visible()
+        || !matches!(reply.content.as_slice(), [MessageContent::ToolResponse(_)])
+    {
+        return;
+    }
+
+    let mut calls = request
+        .content
+        .iter()
+        .filter_map(MessageContent::as_tool_request);
+    let (Some(call), None) = (calls.next(), calls.next()) else {
+        return;
+    };
+    let Ok(tool) = &call.tool_call else {
+        return;
+    };
+    if tool.name != VIEWER_SCREENSHOT || call.id.is_empty() {
+        return;
+    }
+    let visible = reply.agent_visible_content();
+    let [MessageContent::ToolResponse(response)] = visible.content.as_slice() else {
+        return;
+    };
+    let Ok(result) = &response.tool_result else {
+        return;
+    };
+    if call.id != response.id || result.is_error == Some(true) {
+        return;
+    }
+
+    // The viewer encodes at most 690,000 PNG bytes before base64 expansion.
+    let [ContentBlock::Image(image), ContentBlock::Text(receipt)] = result.content.as_slice() else {
+        return;
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(&receipt.text) else {
+        return;
+    };
+    if image.mime_type != "image/png"
+        || image.data.is_empty()
+        || image.data.len() > 920_000
+        || meta["source"] != "Moonlight viewer"
+        || meta["untrustedContent"] != true
+        || meta["frameId"].as_str().is_none_or(str::is_empty)
+    {
+        return;
+    }
+    let Some(item) = items.last_mut() else {
+        return;
+    };
+    if item["type"] == "function_call_output" && item["call_id"] == response.id.as_str() {
+        item["output"] = json!([
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{}", image.data)},
+            {"type": "input_text", "text": receipt.text}
+        ]);
+    }
+}
+
 fn create_codex_request(
     model_config: &ModelConfig,
     system: &str,
     messages: &[Message],
     tools: &[Tool],
 ) -> Result<Value> {
-    let input_items = build_input_items(messages)?;
+    let mut input_items = build_input_items(messages)?;
+    if model_config.supports_vision == Some(true)
+        && tools.iter().any(|tool| tool.name == VIEWER_SCREENSHOT)
+    {
+        attach_viewer_frame(messages, &mut input_items);
+    }
     let reasoning_effort = reasoning_effort_for_config(model_config);
 
     let mut payload = json!({
